@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TranscriptPull</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #1a1d27;
+      --border: #2a2d3a;
+      --text: #e4e4e7;
+      --muted: #8b8d97;
+      --accent: #6366f1;
+      --accent-hover: #818cf8;
+      --red: #ef4444;
+      --green: #22c55e;
+      --yellow: #eab308;
+      --radius: 8px;
+    }
+
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 2rem 1rem;
+    }
+
+    .container { width: 100%; max-width: 800px; }
+
+    header { text-align: center; margin-bottom: 2rem; }
+    header h1 { font-size: 1.8rem; font-weight: 700; letter-spacing: -0.02em; }
+    header p { color: var(--muted); margin-top: 0.25rem; font-size: 0.95rem; }
+
+    .health-dot {
+      display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+      background: var(--muted); margin-left: 0.5rem; vertical-align: middle; transition: background 0.3s;
+    }
+    .health-dot.ok { background: var(--green); }
+    .health-dot.err { background: var(--red); }
+
+    .mode-tabs {
+      display: flex; gap: 0; margin-bottom: 1.25rem;
+      border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden;
+    }
+    .mode-tab {
+      flex: 1; padding: 0.6rem; text-align: center; cursor: pointer;
+      background: var(--surface); color: var(--muted); border: none;
+      font-family: inherit; font-size: 0.9rem; font-weight: 500; transition: all 0.2s;
+    }
+    .mode-tab.active { background: var(--accent); color: #fff; }
+    .mode-tab:not(.active):hover { color: var(--text); }
+
+    .input-row { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; }
+
+    input, select, button {
+      font-family: inherit; font-size: 0.95rem; border: 1px solid var(--border);
+      border-radius: var(--radius); background: var(--surface); color: var(--text);
+      padding: 0.6rem 0.8rem; outline: none; transition: border-color 0.2s;
+    }
+    input:focus, select:focus { border-color: var(--accent); }
+    input[type="text"] { flex: 1; }
+    input[type="number"] { width: 80px; }
+    select { min-width: 70px; cursor: pointer; }
+
+    .btn-primary {
+      background: var(--accent); border-color: var(--accent); cursor: pointer;
+      font-weight: 600; white-space: nowrap;
+    }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-stop {
+      background: var(--red); border-color: var(--red); cursor: pointer;
+      font-weight: 600; white-space: nowrap; color: #fff; display: none;
+    }
+    .btn-stop:hover { opacity: 0.85; }
+
+    .options-row {
+      display: flex; gap: 0.5rem; margin-bottom: 1.5rem; flex-wrap: wrap; align-items: center;
+    }
+
+    .format-btn {
+      background: transparent; border: 1px solid var(--border); color: var(--muted);
+      cursor: pointer; font-size: 0.85rem; padding: 0.4rem 0.75rem;
+    }
+    .format-btn.active { border-color: var(--accent); color: var(--accent); }
+
+    .error-msg {
+      background: rgba(239, 68, 68, 0.1); border: 1px solid rgba(239, 68, 68, 0.3);
+      border-radius: var(--radius); padding: 0.75rem 1rem; color: var(--red);
+      margin-bottom: 1rem; display: none;
+    }
+
+    .transcript-box {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 1rem; max-height: 50vh; overflow-y: auto; white-space: pre-wrap;
+      font-size: 0.9rem; line-height: 1.6; display: none;
+    }
+
+    .download-row { display: none; gap: 0.5rem; margin-top: 0.75rem; }
+
+    .btn-download {
+      background: transparent; border: 1px solid var(--border); color: var(--text);
+      cursor: pointer; font-size: 0.85rem; padding: 0.4rem 0.75rem;
+    }
+    .btn-download:hover { border-color: var(--accent); color: var(--accent); }
+
+    .meta { color: var(--muted); font-size: 0.8rem; margin-top: 0.5rem; }
+    .spinner { display: none; text-align: center; padding: 2rem; color: var(--muted); }
+
+    .channel-section { display: none; }
+
+    .progress-bar-wrapper {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      height: 28px; overflow: hidden; margin-bottom: 0.75rem; display: none;
+    }
+    .progress-bar {
+      height: 100%; background: var(--accent); transition: width 0.3s; width: 0%;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 0.75rem; font-weight: 600; color: #fff; min-width: fit-content;
+      padding: 0 0.5rem;
+    }
+
+    .channel-log {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 0.75rem 1rem; max-height: 40vh; overflow-y: auto; font-size: 0.85rem;
+      line-height: 1.8; display: none; font-family: "SF Mono", Monaco, Consolas, monospace;
+    }
+    .log-ok { color: var(--green); }
+    .log-fail { color: var(--red); }
+    .log-info { color: var(--muted); }
+    .log-warn { color: var(--yellow); }
+
+    .channel-stats { display: none; gap: 1rem; margin-top: 0.75rem; }
+    .stat {
+      background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+      padding: 0.5rem 1rem; font-size: 0.85rem;
+    }
+    .stat strong { display: block; font-size: 1.1rem; }
+
+    .limit-row {
+      display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.75rem;
+      color: var(--muted); font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>TranscriptPull <span class="health-dot" id="healthDot" title="Server status"></span></h1>
+      <p>Extract YouTube transcripts &mdash; single video or entire channel</p>
+    </header>
+
+    <div class="mode-tabs">
+      <button class="mode-tab active" data-mode="video">Single Video</button>
+      <button class="mode-tab" data-mode="channel">Entire Channel</button>
+    </div>
+
+    <!-- ===== SINGLE VIDEO ===== -->
+    <div id="videoSection">
+      <div class="input-row">
+        <input type="text" id="urlInput" placeholder="Paste YouTube URL or video ID..." autofocus />
+        <select id="langSelect"><option value="en">en</option></select>
+        <button class="btn-primary" id="extractBtn">Extract</button>
+      </div>
+
+      <div class="options-row">
+        <button class="format-btn active" data-fmt="clean">Clean Text</button>
+        <button class="format-btn" data-fmt="timestamped">Timestamped</button>
+        <button class="format-btn" data-fmt="srt">SRT</button>
+      </div>
+
+      <div class="error-msg" id="errorMsg"></div>
+      <div class="spinner" id="spinner">Extracting transcript&hellip;</div>
+      <pre class="transcript-box" id="transcriptBox"></pre>
+
+      <div class="download-row" id="downloadRow">
+        <button class="btn-download" id="dlTxt">Download .txt</button>
+        <button class="btn-download" id="dlSrt">Download .srt</button>
+      </div>
+      <div class="meta" id="meta"></div>
+    </div>
+
+    <!-- ===== CHANNEL ===== -->
+    <div id="channelSection" class="channel-section">
+      <div class="input-row">
+        <input type="text" id="channelUrl" placeholder="Paste channel URL (youtube.com/@channel)..." />
+        <select id="channelLang"><option value="en">en</option></select>
+        <button class="btn-primary" id="channelBtn">Crawl Channel</button>
+        <button class="btn-stop" id="stopBtn">Stop</button>
+      </div>
+
+      <div class="limit-row">
+        <label for="videoLimit">Max videos:</label>
+        <input type="number" id="videoLimit" min="0" value="0" placeholder="0 = all" />
+        <span>(0 = all)</span>
+        <span style="margin-left:1rem">Delay:</span>
+        <input type="number" id="delayInput" min="1" max="30" value="3" style="width:55px" />
+        <span>sec</span>
+      </div>
+
+      <div class="options-row">
+        <button class="format-btn active" data-ch-fmt="txt">Download as TXT</button>
+        <button class="format-btn" data-ch-fmt="srt">Download as SRT</button>
+      </div>
+
+      <div class="error-msg" id="channelError"></div>
+      <div class="spinner" id="channelSpinner">Scanning channel&hellip;</div>
+
+      <div class="progress-bar-wrapper" id="progressWrapper">
+        <div class="progress-bar" id="progressBar">0%</div>
+      </div>
+
+      <div class="channel-log" id="channelLog"></div>
+
+      <div class="channel-stats" id="channelStats">
+        <div class="stat"><strong id="statTotal">0</strong> Total</div>
+        <div class="stat"><strong id="statOk" style="color:var(--green)">0</strong> Extracted</div>
+        <div class="stat"><strong id="statFail" style="color:var(--red)">0</strong> Failed</div>
+      </div>
+
+      <div class="download-row" id="channelDownloadRow">
+        <button class="btn-primary" id="channelDownloadBtn">Download All Transcripts (.zip)</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const API = "";
+
+    // --- Video mode elements ---
+    const urlInput = document.getElementById("urlInput");
+    const langSelect = document.getElementById("langSelect");
+    const extractBtn = document.getElementById("extractBtn");
+    const transcriptBox = document.getElementById("transcriptBox");
+    const errorMsg = document.getElementById("errorMsg");
+    const spinner = document.getElementById("spinner");
+    const downloadRow = document.getElementById("downloadRow");
+    const dlTxt = document.getElementById("dlTxt");
+    const dlSrt = document.getElementById("dlSrt");
+    const metaEl = document.getElementById("meta");
+    const healthDot = document.getElementById("healthDot");
+    const formatBtns = document.querySelectorAll("[data-fmt]");
+
+    // --- Channel mode elements ---
+    const channelUrl = document.getElementById("channelUrl");
+    const channelLang = document.getElementById("channelLang");
+    const channelBtn = document.getElementById("channelBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const videoLimit = document.getElementById("videoLimit");
+    const channelError = document.getElementById("channelError");
+    const channelSpinner = document.getElementById("channelSpinner");
+    const progressWrapper = document.getElementById("progressWrapper");
+    const progressBar = document.getElementById("progressBar");
+    const channelLog = document.getElementById("channelLog");
+    const channelStats = document.getElementById("channelStats");
+    const channelDownloadRow = document.getElementById("channelDownloadRow");
+    const channelDownloadBtn = document.getElementById("channelDownloadBtn");
+    const delayInput = document.getElementById("delayInput");
+    const chFormatBtns = document.querySelectorAll("[data-ch-fmt]");
+
+    let currentEntries = [];
+    let currentFormat = "clean";
+    let currentVideoId = "";
+    let channelFormat = "txt";
+    let activeEventSource = null;
+
+    // --- Mode switching ---
+    document.querySelectorAll(".mode-tab").forEach(tab => {
+      tab.addEventListener("click", () => {
+        document.querySelectorAll(".mode-tab").forEach(t => t.classList.remove("active"));
+        tab.classList.add("active");
+        const mode = tab.dataset.mode;
+        document.getElementById("videoSection").style.display = mode === "video" ? "block" : "none";
+        document.getElementById("channelSection").style.display = mode === "channel" ? "block" : "none";
+      });
+    });
+
+    // --- Health check ---
+    async function checkHealth() {
+      try {
+        const res = await fetch(`${API}/health`);
+        if (res.ok) {
+          healthDot.classList.add("ok");
+          healthDot.classList.remove("err");
+          healthDot.title = "Server online";
+        } else { throw new Error(); }
+      } catch {
+        healthDot.classList.add("err");
+        healthDot.classList.remove("ok");
+        healthDot.title = "Server offline — run: python server.py";
+      }
+    }
+    checkHealth();
+    setInterval(checkHealth, 10000);
+
+    // --- Fetch available languages ---
+    let langDebounce = null;
+    urlInput.addEventListener("input", () => {
+      clearTimeout(langDebounce);
+      langDebounce = setTimeout(fetchLanguages, 600);
+    });
+
+    async function fetchLanguages() {
+      const url = urlInput.value.trim();
+      if (!url) return;
+      try {
+        const res = await fetch(`${API}/languages?url=${encodeURIComponent(url)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const prev = langSelect.value;
+        langSelect.innerHTML = "";
+        for (const lang of data.languages) {
+          const opt = document.createElement("option");
+          opt.value = lang.code;
+          opt.textContent = `${lang.code}${lang.is_generated ? " (auto)" : ""}`;
+          langSelect.appendChild(opt);
+        }
+        if ([...langSelect.options].some(o => o.value === prev)) {
+          langSelect.value = prev;
+        }
+      } catch { /* ignore */ }
+    }
+
+    // --- Format helpers ---
+    function formatTime(seconds) {
+      const h = Math.floor(seconds / 3600);
+      const m = Math.floor((seconds % 3600) / 60);
+      const s = Math.floor(seconds % 60);
+      const ms = Math.round((seconds % 1) * 1000);
+      return `${String(h).padStart(2,"0")}:${String(m).padStart(2,"0")}:${String(s).padStart(2,"0")},${String(ms).padStart(3,"0")}`;
+    }
+
+    function toClean(entries) { return entries.map(e => e.text).join("\n"); }
+
+    function toTimestamped(entries) {
+      return entries.map(e => {
+        const mins = Math.floor(e.start / 60);
+        const secs = Math.floor(e.start % 60);
+        return `[${String(mins).padStart(2,"0")}:${String(secs).padStart(2,"0")}] ${e.text}`;
+      }).join("\n");
+    }
+
+    function toSrt(entries) {
+      return entries.map((e, i) => {
+        const start = formatTime(e.start);
+        const end = formatTime(e.start + e.duration);
+        return `${i + 1}\n${start} --> ${end}\n${e.text}\n`;
+      }).join("\n");
+    }
+
+    function renderTranscript() {
+      if (!currentEntries.length) return;
+      const formatters = { clean: toClean, timestamped: toTimestamped, srt: toSrt };
+      transcriptBox.textContent = formatters[currentFormat](currentEntries);
+    }
+
+    // --- Video format toggle ---
+    formatBtns.forEach(btn => {
+      btn.addEventListener("click", () => {
+        formatBtns.forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        currentFormat = btn.dataset.fmt;
+        renderTranscript();
+      });
+    });
+
+    // --- Channel format toggle ---
+    chFormatBtns.forEach(btn => {
+      btn.addEventListener("click", () => {
+        chFormatBtns.forEach(b => b.classList.remove("active"));
+        btn.classList.add("active");
+        channelFormat = btn.dataset.chFmt;
+      });
+    });
+
+    // --- Single video extract ---
+    async function extract() {
+      const url = urlInput.value.trim();
+      if (!url) return;
+
+      errorMsg.style.display = "none";
+      transcriptBox.style.display = "none";
+      downloadRow.style.display = "none";
+      metaEl.textContent = "";
+      spinner.style.display = "block";
+      extractBtn.disabled = true;
+
+      try {
+        const lang = langSelect.value || "en";
+        const res = await fetch(`${API}/transcript?url=${encodeURIComponent(url)}&lang=${encodeURIComponent(lang)}`);
+        const data = await res.json();
+
+        if (!res.ok) {
+          errorMsg.textContent = data.error || "Unknown error";
+          errorMsg.style.display = "block";
+          return;
+        }
+
+        currentEntries = data.entries;
+        currentVideoId = data.video_id;
+        renderTranscript();
+        transcriptBox.style.display = "block";
+        downloadRow.style.display = "flex";
+        metaEl.textContent = `${data.entries.length} entries \u00b7 ${data.source} \u00b7 ${data.language}`;
+      } catch {
+        errorMsg.textContent = "Could not reach server. Is it running?";
+        errorMsg.style.display = "block";
+      } finally {
+        spinner.style.display = "none";
+        extractBtn.disabled = false;
+      }
+    }
+
+    extractBtn.addEventListener("click", extract);
+    urlInput.addEventListener("keydown", e => { if (e.key === "Enter") extract(); });
+
+    // --- Video downloads ---
+    function downloadFile(content, filename) {
+      const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
+    dlTxt.addEventListener("click", () => {
+      const text = currentFormat === "srt" ? toSrt(currentEntries) : toClean(currentEntries);
+      downloadFile(text, `${currentVideoId}_transcript.txt`);
+    });
+
+    dlSrt.addEventListener("click", () => {
+      downloadFile(toSrt(currentEntries), `${currentVideoId}_transcript.srt`);
+    });
+
+    // ===== CHANNEL CRAWL =====
+
+    function resetChannelUI() {
+      channelError.style.display = "none";
+      channelLog.style.display = "block";
+      channelLog.innerHTML = "";
+      channelSpinner.style.display = "block";
+      channelSpinner.textContent = "Scanning channel for videos...";
+      progressWrapper.style.display = "block";
+      progressBar.style.width = "0%";
+      progressBar.textContent = "0%";
+      channelStats.style.display = "none";
+      channelDownloadRow.style.display = "none";
+      channelBtn.disabled = true;
+      channelBtn.style.display = "none";
+      stopBtn.style.display = "block";
+    }
+
+    function finishChannelUI(stopped) {
+      channelSpinner.style.display = "none";
+      channelBtn.disabled = false;
+      channelBtn.style.display = "block";
+      stopBtn.style.display = "none";
+      if (stopped) {
+        addLog("Stopped by user.", "warn");
+      }
+    }
+
+    function stopCrawl() {
+      if (activeEventSource) {
+        activeEventSource.close();
+        activeEventSource = null;
+      }
+      finishChannelUI(true);
+      channelStats.style.display = "flex";
+      // Show download if any were extracted
+      const okCount = parseInt(document.getElementById("statOk").textContent);
+      if (okCount > 0) {
+        channelDownloadRow.style.display = "flex";
+      }
+    }
+
+    stopBtn.addEventListener("click", stopCrawl);
+
+    async function crawlChannel() {
+      const url = channelUrl.value.trim();
+      if (!url) return;
+
+      const limit = parseInt(videoLimit.value) || 0;
+      const lang = channelLang.value || "en";
+
+      resetChannelUI();
+
+      const delay = parseInt(delayInput.value) || 3;
+      const params = new URLSearchParams({ url, lang, delay });
+      if (limit > 0) params.set("limit", limit);
+
+      let success = 0, failed = 0, total = 0;
+
+      try {
+        const evtSource = new EventSource(`${API}/channel/transcripts?${params}`);
+        activeEventSource = evtSource;
+
+        evtSource.onmessage = (event) => {
+          const data = JSON.parse(event.data);
+
+          if (data.type === "scanning") {
+            addLog(data.message, "info");
+          }
+
+          if (data.type === "total") {
+            total = data.count;
+            channelSpinner.textContent = `Found ${total} videos. Extracting transcripts (1s delay between each)...`;
+            addLog(`Found ${total} videos in channel`, "info");
+            addLog("---", "info");
+            document.getElementById("statTotal").textContent = total;
+          }
+
+          if (data.type === "warning") {
+            addLog(`  ⏳ ${data.message}`, "warn");
+          }
+
+          if (data.type === "progress") {
+            const pct = Math.round((data.index / data.total) * 100);
+            progressBar.style.width = pct + "%";
+            progressBar.textContent = `${data.index}/${data.total} (${pct}%)`;
+
+            const retryNote = data.retries > 0 ? ` [${data.retries} retries]` : "";
+            const methodNote = data.method ? ` via ${data.method}` : "";
+            if (data.status === "ok") {
+              success++;
+              addLog(`[${data.index}/${data.total}] OK  ${data.title}  (${data.source}${methodNote})${retryNote}`, "ok");
+            } else {
+              failed++;
+              addLog(`[${data.index}/${data.total}] FAIL  ${data.title}  — ${data.error}${methodNote}${retryNote}`, "fail");
+            }
+
+            document.getElementById("statOk").textContent = success;
+            document.getElementById("statFail").textContent = failed;
+            channelStats.style.display = "flex";
+
+            channelSpinner.textContent = `Processing ${data.index} of ${data.total}...`;
+          }
+
+          if (data.type === "done") {
+            evtSource.close();
+            activeEventSource = null;
+            document.getElementById("statTotal").textContent = data.total;
+            document.getElementById("statOk").textContent = data.success;
+            document.getElementById("statFail").textContent = data.failed;
+
+            if (data.success > 0) {
+              channelDownloadRow.style.display = "flex";
+            }
+            addLog("---", "info");
+            addLog(`Done! ${data.success} transcripts extracted, ${data.failed} failed out of ${data.total}.`, "info");
+            finishChannelUI(false);
+          }
+        };
+
+        evtSource.onerror = () => {
+          evtSource.close();
+          activeEventSource = null;
+          channelError.textContent = "Connection lost. The server may have timed out or crashed. Try with a smaller limit.";
+          channelError.style.display = "block";
+          finishChannelUI(false);
+        };
+      } catch {
+        channelError.textContent = "Could not reach server.";
+        channelError.style.display = "block";
+        finishChannelUI(false);
+      }
+    }
+
+    function addLog(text, type) {
+      const line = document.createElement("div");
+      line.className = `log-${type}`;
+      line.textContent = text;
+      channelLog.appendChild(line);
+      channelLog.scrollTop = channelLog.scrollHeight;
+    }
+
+    channelBtn.addEventListener("click", crawlChannel);
+    channelUrl.addEventListener("keydown", e => { if (e.key === "Enter") crawlChannel(); });
+
+    // --- Channel ZIP download ---
+    channelDownloadBtn.addEventListener("click", () => {
+      const url = channelUrl.value.trim();
+      const lang = channelLang.value || "en";
+      const limit = parseInt(videoLimit.value) || 0;
+      const delay = parseInt(delayInput.value) || 3;
+      const params = new URLSearchParams({ url, lang, format: channelFormat, delay });
+      if (limit > 0) params.set("limit", limit);
+
+      channelDownloadBtn.disabled = true;
+      channelDownloadBtn.textContent = "Preparing ZIP (this takes a while)...";
+
+      fetch(`${API}/channel/download?${params}`)
+        .then(res => {
+          if (!res.ok) throw new Error("Download failed");
+          return res.blob();
+        })
+        .then(blob => {
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = "transcripts.zip";
+          a.click();
+          URL.revokeObjectURL(a.href);
+        })
+        .catch(() => {
+          channelError.textContent = "Download failed. Try again.";
+          channelError.style.display = "block";
+        })
+        .finally(() => {
+          channelDownloadBtn.disabled = false;
+          channelDownloadBtn.textContent = "Download All Transcripts (.zip)";
+        });
+    });
+  </script>
+</body>
+</html>
