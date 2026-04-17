@@ -228,10 +228,22 @@
 
       <div class="download-row" id="channelDownloadRow">
         <button class="btn-primary" id="channelDownloadBtn">Download All Transcripts (.zip)</button>
+        <button class="btn-download" id="channelPdfBtn">Download Combined PDF</button>
+        <button class="btn-primary" id="ebookBtn" style="display:none; background:#7c3aed; border-color:#7c3aed;">Generate Ebook</button>
+      </div>
+
+      <div id="ebookStatus" style="display:none; margin-top:0.75rem;">
+        <div style="background:var(--surface); border:1px solid var(--border); border-radius:var(--radius); padding:1rem;">
+          <div id="ebookProgress" style="color:var(--muted); font-size:0.9rem;">Preparing ebook...</div>
+          <div id="ebookDownloads" style="display:none; margin-top:0.75rem; display:flex; gap:0.5rem; flex-wrap:wrap;">
+          </div>
+        </div>
       </div>
     </div>
   </div>
 
+  <script src="/static/jszip.min.js"></script>
+  <script src="/static/jspdf.umd.min.js"></script>
   <script>
     const API = "";
 
@@ -263,6 +275,11 @@
     const channelStats = document.getElementById("channelStats");
     const channelDownloadRow = document.getElementById("channelDownloadRow");
     const channelDownloadBtn = document.getElementById("channelDownloadBtn");
+    const channelPdfBtn = document.getElementById("channelPdfBtn");
+    const ebookBtn = document.getElementById("ebookBtn");
+    const ebookStatus = document.getElementById("ebookStatus");
+    const ebookProgress = document.getElementById("ebookProgress");
+    const ebookDownloads = document.getElementById("ebookDownloads");
     const delayInput = document.getElementById("delayInput");
     const chFormatBtns = document.querySelectorAll("[data-ch-fmt]");
 
@@ -271,6 +288,7 @@
     let currentVideoId = "";
     let channelFormat = "txt";
     let activeEventSource = null;
+    let cachedTranscripts = [];  // {video_id, title, text, entries}
 
     // --- Mode switching ---
     document.querySelectorAll(".mode-tab").forEach(tab => {
@@ -456,6 +474,7 @@
       channelDownloadRow.style.display = "none";
       channelBtn.disabled = true;
       channelBtn.style.display = "none";
+      channelBtn.textContent = "Crawl Channel";
       stopBtn.style.display = "block";
     }
 
@@ -467,6 +486,8 @@
       if (stopped) {
         addLog("Stopped by user.", "warn");
       }
+      // Show "Resume" if there are cached transcripts
+      channelBtn.textContent = cachedTranscripts.length > 0 ? "Resume Crawl" : "Crawl Channel";
     }
 
     function stopCrawl() {
@@ -492,11 +513,20 @@
       const limit = parseInt(videoLimit.value) || 0;
       const lang = channelLang.value || "en";
 
+      const isResume = cachedTranscripts.length > 0;
       resetChannelUI();
+      // Don't clear cache on resume
+      if (!isResume) cachedTranscripts = [];
 
       const delay = parseInt(delayInput.value) || 3;
       const params = new URLSearchParams({ url, lang, delay });
       if (limit > 0) params.set("limit", limit);
+
+      // Send already-extracted video IDs so backend skips them
+      if (isResume) {
+        const skipIds = cachedTranscripts.map(t => t.video_id).join(",");
+        params.set("skip", skipIds);
+      }
 
       let success = 0, failed = 0, total = 0;
 
@@ -512,9 +542,15 @@
           }
 
           if (data.type === "total") {
-            total = data.count;
-            channelSpinner.textContent = `Found ${total} videos. Extracting transcripts (1s delay between each)...`;
-            addLog(`Found ${total} videos in channel`, "info");
+            total = data.remaining || data.count;
+            const skipped = data.skipped || 0;
+            if (skipped > 0) {
+              channelSpinner.textContent = `Found ${data.count} videos, ${skipped} already done. Extracting ${total} remaining...`;
+              addLog(`Found ${data.count} videos — skipping ${skipped} already extracted`, "info");
+            } else {
+              channelSpinner.textContent = `Found ${total} videos. Extracting transcripts...`;
+              addLog(`Found ${total} videos in channel`, "info");
+            }
             addLog("---", "info");
             document.getElementById("statTotal").textContent = total;
           }
@@ -532,6 +568,12 @@
             const methodNote = data.method ? ` via ${data.method}` : "";
             if (data.status === "ok") {
               success++;
+              cachedTranscripts.push({
+                video_id: data.video_id,
+                title: data.title,
+                text: data.text,
+                entries: data.entries,
+              });
               addLog(`[${data.index}/${data.total}] OK  ${data.title}  (${data.source}${methodNote})${retryNote}`, "ok");
             } else {
               failed++;
@@ -586,38 +628,231 @@
     channelBtn.addEventListener("click", crawlChannel);
     channelUrl.addEventListener("keydown", e => { if (e.key === "Enter") crawlChannel(); });
 
-    // --- Channel ZIP download ---
-    channelDownloadBtn.addEventListener("click", () => {
-      const url = channelUrl.value.trim();
-      const lang = channelLang.value || "en";
-      const limit = parseInt(videoLimit.value) || 0;
-      const delay = parseInt(delayInput.value) || 3;
-      const params = new URLSearchParams({ url, lang, format: channelFormat, delay });
-      if (limit > 0) params.set("limit", limit);
+    // --- Channel ZIP download (client-side from cached transcripts) ---
+    channelDownloadBtn.addEventListener("click", async () => {
+      if (!cachedTranscripts.length) {
+        channelError.textContent = "No transcripts to download. Run the crawl first.";
+        channelError.style.display = "block";
+        return;
+      }
 
       channelDownloadBtn.disabled = true;
-      channelDownloadBtn.textContent = "Preparing ZIP (this takes a while)...";
+      channelDownloadBtn.textContent = "Building ZIP...";
 
-      fetch(`${API}/channel/download?${params}`)
-        .then(res => {
-          if (!res.ok) throw new Error("Download failed");
-          return res.blob();
-        })
-        .then(blob => {
-          const a = document.createElement("a");
-          a.href = URL.createObjectURL(blob);
-          a.download = "transcripts.zip";
-          a.click();
-          URL.revokeObjectURL(a.href);
-        })
-        .catch(() => {
-          channelError.textContent = "Download failed. Try again.";
-          channelError.style.display = "block";
-        })
-        .finally(() => {
-          channelDownloadBtn.disabled = false;
-          channelDownloadBtn.textContent = "Download All Transcripts (.zip)";
+      try {
+        const zip = new JSZip();
+        for (const t of cachedTranscripts) {
+          const safeTitle = t.title.replace(/[^\w\s-]/g, "").substring(0, 80).trim();
+          const basename = `${safeTitle}_${t.video_id}`;
+
+          if (channelFormat === "srt" && t.entries && t.entries.length) {
+            const srt = t.entries.map((e, i) => {
+              const start = formatTime(e.start);
+              const end = formatTime(e.start + e.duration);
+              return `${i + 1}\n${start} --> ${end}\n${e.text}\n`;
+            }).join("\n");
+            zip.file(`${basename}.srt`, srt);
+          } else {
+            zip.file(`${basename}.txt`, t.text);
+          }
+        }
+
+        const blob = await zip.generateAsync({ type: "blob" });
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = "transcripts.zip";
+        a.click();
+        URL.revokeObjectURL(a.href);
+      } catch {
+        channelError.textContent = "Failed to build ZIP.";
+        channelError.style.display = "block";
+      } finally {
+        channelDownloadBtn.disabled = false;
+        channelDownloadBtn.textContent = "Download All Transcripts (.zip)";
+      }
+    });
+
+    // --- Channel PDF download (client-side from cached transcripts) ---
+    channelPdfBtn.addEventListener("click", () => {
+      if (!cachedTranscripts.length) {
+        channelError.textContent = "No transcripts to download. Run the crawl first.";
+        channelError.style.display = "block";
+        return;
+      }
+
+      channelPdfBtn.disabled = true;
+      channelPdfBtn.textContent = "Building PDF...";
+
+      try {
+        const { jsPDF } = window.jspdf;
+        const doc = new jsPDF({ unit: "mm", format: "a4" });
+        const pageW = doc.internal.pageSize.getWidth();
+        const pageH = doc.internal.pageSize.getHeight();
+        const margin = 15;
+        const maxW = pageW - margin * 2;
+        let y = margin;
+
+        for (let ti = 0; ti < cachedTranscripts.length; ti++) {
+          const t = cachedTranscripts[ti];
+
+          // Start each transcript on a new page (except the first)
+          if (ti > 0) {
+            doc.addPage();
+            y = margin;
+          }
+
+          // Title
+          doc.setFont("helvetica", "bold");
+          doc.setFontSize(14);
+          const titleLines = doc.splitTextToSize(t.title, maxW);
+          for (const line of titleLines) {
+            if (y + 8 > pageH - margin) { doc.addPage(); y = margin; }
+            doc.text(line, margin, y);
+            y += 7;
+          }
+
+          // Video ID
+          doc.setFont("helvetica", "normal");
+          doc.setFontSize(9);
+          doc.setTextColor(120);
+          doc.text(`youtube.com/watch?v=${t.video_id}`, margin, y + 2);
+          doc.setTextColor(0);
+          y += 8;
+
+          // Separator line
+          doc.setDrawColor(200);
+          doc.line(margin, y, pageW - margin, y);
+          y += 6;
+
+          // Body text
+          doc.setFont("helvetica", "normal");
+          doc.setFontSize(10);
+          const bodyLines = doc.splitTextToSize(t.text || "", maxW);
+          for (const line of bodyLines) {
+            if (y + 5 > pageH - margin) { doc.addPage(); y = margin; }
+            doc.text(line, margin, y);
+            y += 4.5;
+          }
+        }
+
+        doc.save("transcripts.pdf");
+      } catch (err) {
+        channelError.textContent = "Failed to build PDF: " + err.message;
+        channelError.style.display = "block";
+      } finally {
+        channelPdfBtn.disabled = false;
+        channelPdfBtn.textContent = "Download Combined PDF";
+      }
+    });
+
+    // ===== EBOOK GENERATION =====
+
+    // Check if ebook generation is available
+    async function checkEbookStatus() {
+      try {
+        const res = await fetch(`${API}/ebook/status`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.available) {
+            ebookBtn.style.display = "block";
+          }
+        }
+      } catch { /* server may not support ebook yet */ }
+    }
+    checkEbookStatus();
+
+    ebookBtn.addEventListener("click", async () => {
+      if (!cachedTranscripts.length) {
+        channelError.textContent = "No transcripts to generate ebook from. Run the crawl first.";
+        channelError.style.display = "block";
+        return;
+      }
+
+      ebookBtn.disabled = true;
+      ebookBtn.textContent = "Generating...";
+      ebookStatus.style.display = "block";
+      ebookDownloads.style.display = "none";
+      ebookDownloads.innerHTML = "";
+      ebookProgress.textContent = "Sending transcripts to AI for analysis...";
+      channelError.style.display = "none";
+
+      try {
+        // Send transcripts (title + text only, not entries)
+        const payload = {
+          transcripts: cachedTranscripts.map(t => ({
+            title: t.title,
+            text: t.text,
+          })),
+        };
+
+        const res = await fetch(`${API}/ebook/generate`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
         });
+
+        if (!res.ok) {
+          const err = await res.json();
+          throw new Error(err.error || "Failed to start ebook generation");
+        }
+
+        const { job_id } = await res.json();
+
+        // Poll for progress
+        const pollInterval = setInterval(async () => {
+          try {
+            const progressRes = await fetch(`${API}/ebook/progress/${job_id}`);
+            if (!progressRes.ok) {
+              clearInterval(pollInterval);
+              throw new Error("Failed to check progress");
+            }
+
+            const job = await progressRes.json();
+            ebookProgress.textContent = job.progress || job.status;
+
+            if (job.status === "done" && job.result) {
+              clearInterval(pollInterval);
+              ebookProgress.textContent = `"${job.result.book_title}" is ready!`;
+              ebookDownloads.style.display = "flex";
+
+              const pdfLink = document.createElement("a");
+              pdfLink.href = `${API}/ebook/download/${job.result.pdf_id}`;
+              pdfLink.className = "btn-primary";
+              pdfLink.style.cssText = "text-decoration:none; padding:0.5rem 1rem; border-radius:var(--radius); font-size:0.9rem; background:#7c3aed; border:1px solid #7c3aed; color:#fff; font-weight:600;";
+              pdfLink.textContent = "Download PDF";
+              ebookDownloads.appendChild(pdfLink);
+
+              const epubLink = document.createElement("a");
+              epubLink.href = `${API}/ebook/download/${job.result.epub_id}`;
+              epubLink.className = "btn-download";
+              epubLink.style.cssText = "text-decoration:none; padding:0.5rem 1rem; border-radius:var(--radius); font-size:0.9rem; border:1px solid var(--border); color:var(--text);";
+              epubLink.textContent = "Download EPUB";
+              ebookDownloads.appendChild(epubLink);
+
+              ebookBtn.disabled = false;
+              ebookBtn.textContent = "Generate Ebook";
+            }
+
+            if (job.status === "error") {
+              clearInterval(pollInterval);
+              throw new Error(job.error || "Ebook generation failed");
+            }
+          } catch (pollErr) {
+            clearInterval(pollInterval);
+            channelError.textContent = pollErr.message;
+            channelError.style.display = "block";
+            ebookBtn.disabled = false;
+            ebookBtn.textContent = "Generate Ebook";
+          }
+        }, 3000);
+
+      } catch (err) {
+        channelError.textContent = err.message;
+        channelError.style.display = "block";
+        ebookBtn.disabled = false;
+        ebookBtn.textContent = "Generate Ebook";
+        ebookStatus.style.display = "none";
+      }
     });
   </script>
 </body>

@@ -6,11 +6,14 @@ Falls back to youtube-transcript-api for speed when not rate-limited.
 
 import io
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
+import threading
 import time
+import uuid
 import zipfile
 
 import scrapetube
@@ -26,6 +29,12 @@ from youtube_transcript_api._errors import (
 
 app = Flask(__name__)
 CORS(app)
+
+logger = logging.getLogger(__name__)
+
+# Ebook generation store: {job_id: {"status", "result", "error"}}
+_ebook_jobs = {}
+_ebook_files = {}  # {file_id: {"bytes": bytes, "filename": str, "created": float}}
 
 # Ensure deno is on PATH for yt-dlp EJS
 DENO_PATH = os.path.expanduser("~/.deno/bin")
@@ -46,6 +55,8 @@ CHANNEL_PATTERNS = [
 ]
 
 DEFAULT_DELAY = 3
+BATCH_SIZE = 10
+BATCH_PAUSE = 15  # seconds between batches to avoid rate-limiting
 
 
 def extract_video_id(url_or_id: str) -> str | None:
@@ -226,9 +237,17 @@ def entries_to_srt(entries: list[dict]) -> str:
 
 # ========== ROUTES ==========
 
+PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
 @app.route("/")
 def index():
-    return send_file(os.path.join(os.path.dirname(__file__), "index.html"))
+    return send_file(os.path.join(PROJECT_DIR, "index.html"))
+
+
+@app.route("/static/<path:filename>")
+def static_file(filename):
+    return send_file(os.path.join(PROJECT_DIR, filename))
 
 
 @app.route("/health")
@@ -339,6 +358,7 @@ def channel_transcripts_stream():
     lang = request.args.get("lang", "en").strip()
     limit = request.args.get("limit", "0").strip()
     delay = request.args.get("delay", str(DEFAULT_DELAY)).strip()
+    skip_ids = request.args.get("skip", "").strip()
 
     if not url:
         return jsonify({"error": "Missing 'url' parameter"}), 400
@@ -357,6 +377,8 @@ def channel_transcripts_stream():
     except ValueError:
         delay_sec = DEFAULT_DELAY
 
+    already_done = set(skip_ids.split(",")) if skip_ids else set()
+
     def generate():
         kwargs = {"channel_url": url, "limit": limit_int} if limit_int else {"channel_url": url}
 
@@ -365,29 +387,62 @@ def channel_transcripts_stream():
         videos = list(scrapetube.get_channel(**kwargs))
         total = len(videos)
 
-        yield f"data: {json.dumps({'type': 'total', 'count': total})}\n\n"
+        # Filter out already-extracted videos
+        remaining = [(i, v) for i, v in enumerate(videos) if v.get("videoId", "") not in already_done]
+        skipped = total - len(remaining)
+        total_batches = (len(remaining) + BATCH_SIZE - 1) // BATCH_SIZE if remaining else 0
+
+        yield f"data: {json.dumps({'type': 'total', 'count': total, 'skipped': skipped, 'remaining': len(remaining), 'batches': total_batches, 'batch_size': BATCH_SIZE})}\n\n"
 
         success = 0
         failed = 0
 
-        for i, video in enumerate(videos):
-            vid = video.get("videoId", "")
-            title = video.get("title", {}).get("runs", [{}])[0].get("text", vid)
+        for batch_num in range(total_batches):
+            batch_start = batch_num * BATCH_SIZE
+            batch_end = min(batch_start + BATCH_SIZE, len(remaining))
+            batch = remaining[batch_start:batch_end]
 
-            if i > 0:
-                time.sleep(delay_sec)
+            if batch_num > 0:
+                yield f"data: {json.dumps({'type': 'batch_pause', 'batch': batch_num + 1, 'total_batches': total_batches, 'pause_seconds': BATCH_PAUSE})}\n\n"
+                time.sleep(BATCH_PAUSE)
 
-            # Always use Tor for channel crawling to protect your IP
-            result = fetch_transcript_tor_only(vid, lang)
+            yield f"data: {json.dumps({'type': 'batch_start', 'batch': batch_num + 1, 'total_batches': total_batches})}\n\n"
 
-            if result["status"] == "ok":
-                success += 1
-            else:
-                failed += 1
+            for j, (orig_index, video) in enumerate(batch):
+                vid = video.get("videoId", "")
+                title = video.get("title", {}).get("runs", [{}])[0].get("text", vid)
+                overall_index = batch_start + j
 
-            yield f"data: {json.dumps({'type': 'progress', 'index': i + 1, 'total': total, 'video_id': vid, 'title': title, 'status': result['status'], 'error': result.get('error'), 'source': result.get('source'), 'method': result.get('method')})}\n\n"
+                if j > 0:
+                    time.sleep(delay_sec)
 
-        yield f"data: {json.dumps({'type': 'done', 'success': success, 'failed': failed, 'total': total})}\n\n"
+                result = fetch_transcript_tor_only(vid, lang)
+
+                if result["status"] == "ok":
+                    success += 1
+                else:
+                    failed += 1
+
+                evt = {
+                    'type': 'progress',
+                    'index': overall_index + 1,
+                    'total': len(remaining),
+                    'batch': batch_num + 1,
+                    'total_batches': total_batches,
+                    'video_id': vid,
+                    'title': title,
+                    'status': result['status'],
+                    'error': result.get('error'),
+                    'source': result.get('source'),
+                    'method': result.get('method'),
+                }
+                if result['status'] == 'ok':
+                    evt['text'] = result['text']
+                    evt['entries'] = result['entries']
+
+                yield f"data: {json.dumps(evt)}\n\n"
+
+        yield f"data: {json.dumps({'type': 'done', 'success': success, 'failed': failed, 'total': total, 'skipped': skipped, 'remaining': len(remaining)})}\n\n"
 
     return Response(stream_with_context(generate()), mimetype="text/event-stream")
 
@@ -425,29 +480,40 @@ def channel_download():
     except Exception as exc:
         return jsonify({"error": f"Failed to fetch channel videos: {exc}"}), 500
 
+    total = len(videos)
+    total_batches = (total + BATCH_SIZE - 1) // BATCH_SIZE
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for i, video in enumerate(videos):
-            vid = video.get("videoId", "")
-            title = video.get("title", {}).get("runs", [{}])[0].get("text", vid)
-            safe_title = re.sub(r'[^\w\s-]', '', title)[:80].strip()
-            filename = f"{safe_title}_{vid}"
+        for batch_num in range(total_batches):
+            batch_start = batch_num * BATCH_SIZE
+            batch_end = min(batch_start + BATCH_SIZE, total)
+            batch = videos[batch_start:batch_end]
 
-            if i > 0:
-                time.sleep(delay_sec)
+            if batch_num > 0:
+                time.sleep(BATCH_PAUSE)
 
-            result = fetch_transcript_tor_only(vid, lang)
-            if result["status"] != "ok":
-                continue
+            for j, video in enumerate(batch):
+                vid = video.get("videoId", "")
+                title = video.get("title", {}).get("runs", [{}])[0].get("text", vid)
+                safe_title = re.sub(r'[^\w\s-]', '', title)[:80].strip()
+                filename = f"{safe_title}_{vid}"
 
-            if fmt == "srt" and result["entries"]:
-                content = entries_to_srt(result["entries"])
-                ext = "srt"
-            else:
-                content = result["text"]
-                ext = "txt"
+                if j > 0:
+                    time.sleep(delay_sec)
 
-            zf.writestr(f"{filename}.{ext}", content)
+                result = fetch_transcript_tor_only(vid, lang)
+                if result["status"] != "ok":
+                    continue
+
+                if fmt == "srt" and result["entries"]:
+                    content = entries_to_srt(result["entries"])
+                    ext = "srt"
+                else:
+                    content = result["text"]
+                    ext = "txt"
+
+                zf.writestr(f"{filename}.{ext}", content)
 
     buf.seek(0)
     return Response(
@@ -457,5 +523,114 @@ def channel_download():
     )
 
 
+# ========== EBOOK ROUTES ==========
+
+@app.route("/ebook/status")
+def ebook_status():
+    """Check if ebook generation is available (API key configured)."""
+    available = bool(os.environ.get("ZHIPU_API_KEY"))
+    return jsonify({"available": available})
+
+
+@app.route("/ebook/generate", methods=["POST"])
+def ebook_generate():
+    """Start ebook generation from transcripts. Returns a job ID for polling."""
+    data = request.get_json()
+    if not data or not data.get("transcripts"):
+        return jsonify({"error": "Missing 'transcripts' in request body"}), 400
+
+    if not os.environ.get("ZHIPU_API_KEY"):
+        return jsonify({"error": "ZHIPU_API_KEY not configured on server"}), 503
+
+    transcripts = data["transcripts"]
+    if not isinstance(transcripts, list) or len(transcripts) == 0:
+        return jsonify({"error": "transcripts must be a non-empty list"}), 400
+
+    # Validate each transcript has title and text
+    clean_transcripts = []
+    for t in transcripts:
+        title = t.get("title", "").strip()
+        text = t.get("text", "").strip()
+        if title and text:
+            clean_transcripts.append({"title": title, "text": text})
+
+    if not clean_transcripts:
+        return jsonify({"error": "No valid transcripts with title and text found"}), 400
+
+    job_id = str(uuid.uuid4())
+    _ebook_jobs[job_id] = {"status": "started", "progress": "Initializing...", "result": None, "error": None}
+
+    def _run_generation():
+        try:
+            from ebook_generator import generate_ebook
+
+            def on_progress(stage, detail):
+                _ebook_jobs[job_id]["status"] = stage
+                _ebook_jobs[job_id]["progress"] = detail
+
+            result = generate_ebook(clean_transcripts, progress_callback=on_progress)
+
+            # Store generated files
+            safe_title = re.sub(r'[^\w\s-]', '', result["book_title"])[:60].strip() or "ebook"
+            safe_title = safe_title.replace(" ", "_")
+
+            pdf_id = str(uuid.uuid4())
+            epub_id = str(uuid.uuid4())
+
+            _ebook_files[pdf_id] = {
+                "bytes": result["pdf_bytes"],
+                "filename": f"{safe_title}.pdf",
+                "content_type": "application/pdf",
+                "created": time.time(),
+            }
+            _ebook_files[epub_id] = {
+                "bytes": result["epub_bytes"],
+                "filename": f"{safe_title}.epub",
+                "content_type": "application/epub+zip",
+                "created": time.time(),
+            }
+
+            _ebook_jobs[job_id]["status"] = "done"
+            _ebook_jobs[job_id]["progress"] = "Complete!"
+            _ebook_jobs[job_id]["result"] = {
+                "book_title": result["book_title"],
+                "subtitle": result["subtitle"],
+                "pdf_id": pdf_id,
+                "epub_id": epub_id,
+            }
+        except Exception as exc:
+            logger.exception("Ebook generation failed")
+            _ebook_jobs[job_id]["status"] = "error"
+            _ebook_jobs[job_id]["error"] = str(exc)[:300]
+
+    thread = threading.Thread(target=_run_generation, daemon=True)
+    thread.start()
+
+    return jsonify({"job_id": job_id})
+
+
+@app.route("/ebook/progress/<job_id>")
+def ebook_progress(job_id):
+    """Poll ebook generation progress."""
+    job = _ebook_jobs.get(job_id)
+    if not job:
+        return jsonify({"error": "Job not found"}), 404
+    return jsonify(job)
+
+
+@app.route("/ebook/download/<file_id>")
+def ebook_download(file_id):
+    """Download a generated ebook file (PDF or EPUB)."""
+    entry = _ebook_files.get(file_id)
+    if not entry:
+        return jsonify({"error": "File not found or expired"}), 404
+
+    return Response(
+        entry["bytes"],
+        mimetype=entry["content_type"],
+        headers={"Content-Disposition": f"attachment; filename={entry['filename']}"},
+    )
+
+
 if __name__ == "__main__":
-    app.run(debug=True, port=5050)
+    app.run(debug=True, port=5055)
